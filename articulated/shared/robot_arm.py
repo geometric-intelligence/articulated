@@ -121,3 +121,107 @@ class RobotArmKinematics:
         R2 = Rotation.random(random_state=rng.integers(0, 2**31))
 
         return (R1, R2)
+    
+class RobotArm2DKinematics:
+    """Kinematics utilities for a 2-joint arm on SO(2) x SO(2).
+
+    Each joint is parameterized by a scalar angle (SO(2) / 2D torus).
+    Configuration is represented as (theta1, theta2) in radians.
+    """
+
+    def __init__(self, link_lengths: tuple[float, float] = (1.0, 1.0)):
+        """Initialize robot arm.
+
+        Args:
+            link_lengths: Lengths of the two arm segments.
+        """
+        self.link_lengths = link_lengths
+
+    def integrate_velocity(
+        self,
+        current_orientation: tuple[float, float],
+        angular_velocity: np.ndarray,
+        dt: float,
+    ) -> tuple[float, float]:
+        """Integrate scalar angular velocities to update joint angles.
+
+        Args:
+            current_orientation: Current joint angles (theta1, theta2) in radians.
+            angular_velocity: Angular velocities [qdot1, qdot2] (2D).
+            dt: Time step.
+
+        Returns:
+            Updated joint angles (theta1, theta2), wrapped to [0, 2*pi).
+        """
+        theta1, theta2 = current_orientation
+        qdot1, qdot2 = float(angular_velocity[0]), float(angular_velocity[1])
+
+        theta1_new = (theta1 + qdot1 * dt) % (2.0 * np.pi)
+        theta2_new = (theta2 + qdot2 * dt) % (2.0 * np.pi)
+
+        return (theta1_new, theta2_new)
+
+    def forward_kinematics(
+        self, joint_orientations: tuple[float, float]
+    ) -> np.ndarray:
+        """Compute end-effector position from joint angles.
+
+        Args:
+            joint_orientations: Joint angles (theta1, theta2) in radians.
+
+        Returns:
+            End-effector position (x, y) in 2D space.
+        """
+        theta1, theta2 = joint_orientations
+        L1, L2 = self.link_lengths
+
+        x = L1 * np.cos(theta1) + L2 * np.cos(theta1 + theta2)
+        y = L1 * np.sin(theta1) + L2 * np.sin(theta1 + theta2)
+
+        return np.array([x, y])
+
+    def geodesic_distance(
+        self,
+        config1: tuple[float, float],
+        config2: tuple[float, float],
+    ) -> float:
+        """Compute geodesic distance between two configurations on SO(2) x SO(2).
+
+        Uses circular distance on each angle, then combines as Euclidean norm.
+
+        Args:
+            config1: First configuration (theta1, theta2).
+            config2: Second configuration (theta1, theta2).
+
+        Returns:
+            Geodesic distance.
+        """
+        TWO_PI = 2.0 * np.pi
+
+        def _circular_dist(a: float, b: float) -> float:
+            diff = abs(a - b) % TWO_PI
+            return min(diff, TWO_PI - diff)
+
+        d1 = _circular_dist(config1[0], config2[0])
+        d2 = _circular_dist(config1[1], config2[1])
+
+        return float(np.sqrt(d1**2 + d2**2))
+
+    def sample_random_configuration(
+        self, rng: np.random.Generator | None = None
+    ) -> tuple[float, float]:
+        """Sample a random configuration uniformly on SO(2) x SO(2).
+
+        Args:
+            rng: Random number generator.
+
+        Returns:
+            Random joint angles (theta1, theta2) in [0, 2*pi).
+        """
+        if rng is None:
+            rng = np.random.default_rng()
+
+        theta1 = float(rng.uniform(0.0, 2.0 * np.pi))
+        theta2 = float(rng.uniform(0.0, 2.0 * np.pi))
+
+        return (theta1, theta2)
