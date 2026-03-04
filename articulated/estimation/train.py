@@ -14,6 +14,7 @@ from lightning.pytorch.loggers import WandbLogger
 
 from articulated.estimation.datamodule import EstimationDataModule
 from articulated.estimation.model import StateEstimationModel
+import numpy as np
 
 
 def load_config(config_path: str) -> dict:

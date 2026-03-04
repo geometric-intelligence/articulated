@@ -1,22 +1,36 @@
-# Team RL: Baseline configuration (raw observations, tuned PPO v2)
+# Team RL: Tuned baseline 2 (lower LR, larger rollout buffer)
 # Usage: python -m articulated.rl.train --config articulated/configs/rl/baseline_tuned2.yaml
 
-seed: 42
+seed: 123
 
 agent:
   algorithm: "ppo"
   use_embedding: false
-  learning_rate: 2e-4
+  learning_rate: 1.0e-4
   n_steps: 4096
   batch_size: 128
   clip_range: 0.2
   device: "cpu"
   tensorboard_log: "logs/rl"
   normalize_observations: true
-  normalize_rewards: false
+  normalize_rewards: true
   clip_obs: 10.0
+  net_arch: [256, 256]
 
 training:
-  total_timesteps: 500000
-  eval_freq: 50000
-  save_path: "checkpoints/rl/baseline_ppo_tuned2"
+  total_timesteps: 1000000
+  eval_freq: 20000
+  save_path: "checkpoints/rl/baseline_tuned2_ppo"
+
+logging:
+  tb_log_name: "baseline_tuned2"
+
+
+# VecNormalize stats saved to: checkpoints/rl/baseline_tuned2_ppo_vecnorm.pkl
+# Model saved to: checkpoints/rl/baseline_tuned2_ppo.zip
+
+# ==================================================
+# Final Evaluation
+# ==================================================
+# Mean reward: -3.68 +/- 1.14
+# Mean episode length: 50.0

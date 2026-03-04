@@ -1,0 +1,44 @@
+# Estimation: SO(2) GRU - better gating for path integration
+# Usage: python -m articulated.estimation.train --config articulated/configs/estimation/gru_so2.yaml
+
+seed: 42
+
+data:
+  manifold: "so2"
+  batch_size: 128
+  seq_length: 50            # shorter sequences = easier integration task
+  n_trajectories_train: 5000
+  n_trajectories_val: 500
+  n_place_cells: 32         # back to 32, simpler target
+  dt: 0.01
+  seed: 42
+  velocity_sigma: 0.5       # smoother velocities = easier to integrate
+  velocity_theta: 2.0
+  provide_init_pos: true
+  place_cell_kappa: 20.0    # very sharp = near one-hot = easier classification
+  num_workers: 4
+
+model:
+  model_type: "gru"         # GRU instead of vanilla RNN
+  input_size: 2
+  hidden_size: 256
+  output_size: 32
+  learning_rate: 5.0e-4
+  weight_decay: 1.0e-4
+  use_init_pos: true
+  dropout: 0.2
+  init_pos_size: 4
+
+trainer:
+  max_epochs: 300
+  accelerator: "auto"
+  devices: 1
+  log_every_n_steps: 10
+
+checkpoint_dir: "checkpoints/estimation_gru"
+
+logging:
+  wandb: false
+  project: "articulated-estimation"
+  name: "gru-so2"
+  save_dir: "logs/estimation_gru"

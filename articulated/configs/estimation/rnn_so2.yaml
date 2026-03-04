@@ -1,0 +1,44 @@
+# Estimation: SO(2) RNN v2 - more data, longer training
+# Usage: python -m articulated.estimation.train --config articulated/configs/estimation/rnn_so2_v2.yaml
+
+seed: 42
+
+data:
+  manifold: "so2"
+  batch_size: 128
+  seq_length: 100
+  n_trajectories_train: 5000    # 5x more training data
+  n_trajectories_val: 500
+  n_place_cells: 64             # more place cells = richer targets
+  dt: 0.01
+  seed: 42
+  velocity_sigma: 1.0
+  velocity_theta: 2.0
+  provide_init_pos: true
+  place_cell_kappa: 10.0        # sharper place cell tuning
+  num_workers: 4
+
+model:
+  model_type: "rnn"
+  input_size: 2
+  hidden_size: 256
+  output_size: 64               # must match n_place_cells
+  learning_rate: 1.0e-3
+  weight_decay: 1.0e-4
+  use_init_pos: true
+  dropout: 0.3                  # less dropout = more capacity
+  init_pos_size: 4
+
+trainer:
+  max_epochs: 200               # train longer
+  accelerator: "auto"
+  devices: 1
+  log_every_n_steps: 10
+
+checkpoint_dir: "checkpoints/estimation_v2"
+
+logging:
+  wandb: false
+  project: "articulated-estimation"
+  name: "rnn-so2-v2"
+  save_dir: "logs/estimation_v2"

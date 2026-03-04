@@ -1,289 +1,267 @@
-"""RL agents for Reacher benchmark.
+"""RL agents for Reacher benchmark (PPO only).
 
-Tasks:
-1. Set up RL training with stable-baselines3
-2. Implement training loop
-3. Compare raw vs embedded observations
+Supports training with:
+  - Raw observations (baseline)       use_embedding=False
+  - Embedded observations (RNN h_t)   use_embedding=True
+
+All fields present in baseline.yaml are accepted by RLAgent.__init__:
+  algorithm, use_embedding, embedding_model_path, learning_rate, n_steps,
+  batch_size, clip_range, device, tensorboard_log, normalize_observations,
+  normalize_rewards, clip_obs, seed, history_length.
 """
 
-from typing import Optional, Tuple
+from __future__ import annotations
 
-import gymnasium as gym
+from pathlib import Path
+from typing import Optional
+
 import numpy as np
-from stable_baselines3 import PPO, SAC
+import gymnasium as gym
+from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import EvalCallback
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv, VecEnv, VecMonitor, VecNormalize
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
+from articulated.estimation.model import StateEstimationModel
 from articulated.rl.environment import ReacherWithEmbedding
 
 
 class RLAgent:
-    """RL agent for Reacher benchmark.
+    """PPO agent for Reacher benchmark.
 
-    Supports training with:
-    - Raw observations (baseline)
-    - Embedded observations (from Team Estimation)
+    Supports raw observations (baseline) and RNN-embedded observations.
+    Observation normalisation via VecNormalize is supported for the raw
+    baseline (normalize_observations=True); it is disabled automatically
+    for the embedded mode since the hidden state is already well-scaled.
     """
 
     def __init__(
         self,
-        algorithm: str = "ppo",
+        algorithm: str = "ppo",            # only PPO supported; kept for YAML compat
         use_embedding: bool = False,
         embedding_model_path: Optional[str] = None,
         learning_rate: float = 3e-4,
+        seed: Optional[int] = None,
+        history_length: int = 10,
+        device: str = "cpu",
         n_steps: int = 2048,
         batch_size: int = 64,
         clip_range: float = 0.2,
-        policy: str = "MlpPolicy",
-        device: str = "auto",
-        tensorboard_log: Optional[str] = None,
+        net_arch: list = None,
+        tensorboard_log: str = "logs/rl",
         normalize_observations: bool = False,
         normalize_rewards: bool = False,
         clip_obs: float = 10.0,
-        history_length: int = 10,
-        render_mode: Optional[str] = None,
-        seed: Optional[int] = None,
     ):
-        """Initialize the RL agent.
+        """Initialise agent.
 
         Args:
-            algorithm: RL algorithm ('ppo' or 'sac').
-            use_embedding: Whether to use embeddings.
-            embedding_model_path: Path to Team Estimation's checkpoint.
-            learning_rate: Learning rate.
-            n_steps: Number of steps per rollout (PPO only).
-            batch_size: Mini-batch size (PPO/SAC).
-            clip_range: PPO clipping range.
-            policy: Policy network type for SB3.
-            device: Torch device for SB3 ("cpu", "cuda", "auto").
-            tensorboard_log: Optional TensorBoard log directory.
-            normalize_observations: Whether to normalize observations (VecNormalize).
-            normalize_rewards: Whether to normalize rewards (VecNormalize).
-            clip_obs: Observation clipping range for VecNormalize.
-            history_length: Timesteps of velocity history for embeddings.
-            render_mode: Optional render mode for the env.
-            seed: Random seed.
+            algorithm: Ignored (PPO always used). Kept for config compatibility.
+            use_embedding: If True, use RNN hidden state as policy input.
+            embedding_model_path: Path to .ckpt of trained StateEstimationModel.
+                Required when use_embedding=True.
+            learning_rate: PPO learning rate.
+            seed: Random seed for reproducibility.
+            history_length: Velocity history window fed to the RNN (embedded mode).
+            device: Torch/SB3 device ("cpu", "cuda", "mps").
+            n_steps: PPO rollout steps per env per update.
+            batch_size: PPO minibatch size.
+            clip_range: PPO clipping parameter epsilon.
+            tensorboard_log: Directory for TensorBoard logs.
+            normalize_observations: Wrap envs with VecNormalize obs normalisation.
+                Applied only in raw mode (ignored when use_embedding=True).
+            normalize_rewards: Wrap envs with VecNormalize reward normalisation.
+            clip_obs: VecNormalize obs clipping value.
         """
-        self.algorithm = algorithm.lower()
-        self.use_embedding = use_embedding
+        self.algorithm = "ppo"
+        self.use_embedding = bool(use_embedding)
         self.embedding_model_path = embedding_model_path
-        self.learning_rate = (
-            float(learning_rate) if isinstance(learning_rate, str) else learning_rate
-        )
-        self.n_steps = n_steps
-        self.batch_size = batch_size
-        self.clip_range = clip_range
-        self.policy = policy
-        self.device = device
-        self.tensorboard_log = tensorboard_log
-        self.normalize_observations = normalize_observations
-        self.normalize_rewards = normalize_rewards
-        self.clip_obs = clip_obs
-        self.history_length = history_length
-        self.render_mode = render_mode
+        self.learning_rate = float(learning_rate)
         self.seed = seed
+        self.history_length = int(history_length)
+        self.device = device
+        self.n_steps = int(n_steps)
+        self.batch_size = int(batch_size)
+        self.clip_range = float(clip_range)
+        self.net_arch = net_arch or [64, 64]
+        self.tensorboard_log = tensorboard_log
+        self.normalize_observations = bool(normalize_observations) and not use_embedding
+        self.normalize_rewards = bool(normalize_rewards)
+        self.clip_obs = float(clip_obs)
 
-        self.env: Optional[gym.Env | VecEnv] = None
-        self.model: Optional[PPO | SAC] = None
-        self.embedding_model = None
-        self.vec_normalize: Optional[VecNormalize] = None
+        self.env: Optional[gym.Env] = None
+        self.eval_env: Optional[gym.Env] = None
+        self.model: Optional[PPO] = None
+        self.embedding_model: Optional[StateEstimationModel] = None
+
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
 
     def setup(self) -> None:
-        """Set up the environment and model.
-
-        Loads the embedding model if needed, creates the env, and initializes
-        the SB3 algorithm.
-        """
+        """Set up environments and PPO model."""
+        # 1) Load embedding model if needed
         if self.use_embedding:
             if not self.embedding_model_path:
                 raise ValueError(
-                    "embedding_model_path is required when use_embedding is True."
+                    "use_embedding=True but embedding_model_path is not set. "
+                    "Train the estimation model first and point embedding_model_path "
+                    "to its checkpoint."
                 )
-            from articulated.estimation.model import StateEstimationModel
-
             self.embedding_model = StateEstimationModel.load_for_embedding(
                 self.embedding_model_path
             )
 
-        self.env, self.vec_normalize = self._make_env(
-            render_mode=self.render_mode, training=True
+        # 2) Build envs
+        self.env = self._make_vec_env(training=True)
+        self.eval_env = self._make_vec_env(training=False)
+
+        # 3) PPO model
+        self.model = PPO(
+            "MlpPolicy",
+            self.env,
+            learning_rate=self.learning_rate,
+            n_steps=self.n_steps,
+            batch_size=self.batch_size,
+            clip_range=self.clip_range,
+            policy_kwargs={"net_arch": self.net_arch},
+            seed=self.seed,
+            verbose=1,
+            tensorboard_log=self.tensorboard_log,
+            device=self.device,
         )
 
-        if self.seed is not None:
-            if isinstance(self.env, VecEnv):
-                self.env.seed(self.seed)
-            else:
-                self.env.reset(seed=self.seed)
-                if hasattr(self.env.action_space, "seed"):
-                    self.env.action_space.seed(self.seed)
+    def _make_single_env(self, render_mode: Optional[str] = None) -> gym.Env:
+        """Create one (optionally rendered) wrapped Reacher env."""
+        env = ReacherWithEmbedding(
+            embedding_model=self.embedding_model,
+            use_embedding=self.use_embedding,
+            history_length=self.history_length,
+            render_mode=render_mode,
+            device=self.device,
+        )
+        return Monitor(env)
 
-        if self.algorithm == "ppo":
-            if self.n_steps % self.batch_size != 0:
-                raise ValueError(
-                    "For PPO, n_steps must be divisible by batch_size."
-                )
-            self.model = PPO(
-                self.policy,
-                self.env,
-                learning_rate=self.learning_rate,
-                n_steps=self.n_steps,
-                batch_size=self.batch_size,
-                clip_range=self.clip_range,
-                seed=self.seed,
-                device=self.device,
-                tensorboard_log=self.tensorboard_log,
-                verbose=1,
+    def _make_vec_env(self, training: bool = True) -> DummyVecEnv | VecNormalize:
+        """Build a (optionally normalised) vectorised environment."""
+        vec = DummyVecEnv([lambda: self._make_single_env(render_mode=None)])
+        if self.normalize_observations or self.normalize_rewards:
+            vec = VecNormalize(
+                vec,
+                norm_obs=self.normalize_observations,
+                norm_reward=self.normalize_rewards,
+                clip_obs=self.clip_obs,
+                training=training,   # stats only updated during training env
             )
-        elif self.algorithm == "sac":
-            self.model = SAC(
-                self.policy,
-                self.env,
-                learning_rate=self.learning_rate,
-                batch_size=self.batch_size,
-                seed=self.seed,
-                device=self.device,
-                tensorboard_log=self.tensorboard_log,
-                verbose=1,
-            )
-        else:
-            raise ValueError(f"Unknown algorithm: {self.algorithm}")
+        return vec
+
+    # ------------------------------------------------------------------
+    # Train
+    # ------------------------------------------------------------------
 
     def train(
         self,
-        total_timesteps: int = 100_000,
-        eval_freq: int = 10_000,
+        total_timesteps: int = 500_000,
+        eval_freq: int = 50_000,
         save_path: Optional[str] = None,
+        tb_log_name: str = "ppo",
     ) -> dict:
-        """Train the RL agent.
-
-        TODO: Implement training loop:
-        1. Set up evaluation callback
-        2. Call model.learn()
-        3. Save trained model
+        """Train the PPO agent.
 
         Args:
-            total_timesteps: Total training timesteps.
-            eval_freq: Evaluation frequency.
-            save_path: Path to save the trained model.
+            total_timesteps: Total environment steps.
+            eval_freq: Evaluate every this many steps.
+            save_path: If set, save final model (and VecNormalize stats) here.
+            tb_log_name: Run name shown in TensorBoard.
 
         Returns:
-            Training statistics.
+            Dict with training metadata.
         """
-        if self.model is None or self.env is None:
+        if self.model is None:
             raise RuntimeError("Call setup() before train().")
 
-        eval_env = None
-        eval_vec_norm = None
-        callback = None
-        if eval_freq and eval_freq > 0:
-            eval_env, eval_vec_norm = self._make_env(render_mode=None, training=False)
-            self._sync_vec_normalize(eval_vec_norm)
-            callback = EvalCallback(
-                eval_env,
-                eval_freq=eval_freq,
-                n_eval_episodes=5,
-                deterministic=True,
-                verbose=1,
-            )
+        total_timesteps = int(total_timesteps)
+        eval_freq = int(eval_freq)
 
-        tb_log_name = f"{self.algorithm}_{'embed' if self.use_embedding else 'baseline'}"
+        best_dir = None
+        save_zip = None
+        if save_path:
+            p = Path(save_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            save_zip = str(p.with_suffix("")) + ".zip"
+            best_dir = str(p.parent)
+
+        cb = EvalCallback(
+            self.eval_env,
+            best_model_save_path=best_dir,
+            log_path=best_dir,
+            eval_freq=eval_freq,
+            n_eval_episodes=20,
+            deterministic=True,
+            render=False,
+        )
+
         self.model.learn(
             total_timesteps=total_timesteps,
-            callback=callback,
+            callback=cb,
             tb_log_name=tb_log_name,
         )
 
-        if save_path:
-            self.model.save(save_path)
-            if self.vec_normalize is not None:
-                self.vec_normalize.save(f"{save_path}_vecnormalize.pkl")
-
-        if eval_env is not None:
-            eval_env.close()
+        if save_zip:
+            self.model.save(save_zip)
+            # Save VecNormalize stats alongside the model if applicable
+            if isinstance(self.env, VecNormalize):
+                stats_path = save_zip.replace(".zip", "_vecnorm.pkl")
+                self.env.save(stats_path)
+                print(f"VecNormalize stats saved to: {stats_path}")
+            print(f"Model saved to: {save_zip}")
 
         return {
             "total_timesteps": total_timesteps,
+            "eval_freq": eval_freq,
+            "save_path": save_zip,
         }
 
-    def evaluate(self, n_episodes: int = 10) -> dict:
-        """Evaluate the trained agent.
+    # ------------------------------------------------------------------
+    # Evaluate
+    # ------------------------------------------------------------------
 
-        TODO: Implement evaluation:
-        1. Run n_episodes with deterministic policy
-        2. Compute mean reward and episode length
+    def evaluate(self, n_episodes: int = 20) -> dict:
+        """Evaluate the trained PPO agent.
 
         Args:
-            n_episodes: Number of evaluation episodes.
+            n_episodes: Number of deterministic evaluation episodes.
 
         Returns:
-            Evaluation metrics.
+            Dict with mean_reward, std_reward, mean_length.
         """
         if self.model is None:
             raise RuntimeError("Call setup() and train() before evaluate().")
 
-        eval_env, eval_vec_norm = self._make_env(render_mode=None, training=False)
-        self._sync_vec_normalize(eval_vec_norm)
-        rewards, lengths = evaluate_policy(
+        mean_reward, std_reward = evaluate_policy(
             self.model,
-            eval_env,
+            self.eval_env,
             n_eval_episodes=n_episodes,
             deterministic=True,
-            return_episode_rewards=True,
         )
-        eval_env.close()
 
-        rewards_arr = np.asarray(rewards, dtype=np.float32)
-        lengths_arr = np.asarray(lengths, dtype=np.float32)
+        # Measure episode lengths with deterministic rollout
+        lengths = []
+        for _ in range(n_episodes):
+            obs = self.eval_env.reset()
+            done = False
+            steps = 0
+            while not done:
+                action, _ = self.model.predict(obs, deterministic=True)
+                obs, _, dones, _ = self.eval_env.step(action)
+                done = bool(dones[0])
+                steps += 1
+            lengths.append(steps)
 
         return {
-            "mean_reward": float(rewards_arr.mean()),
-            "std_reward": float(rewards_arr.std()),
-            "mean_length": float(lengths_arr.mean()),
-            "std_length": float(lengths_arr.std()),
+            "mean_reward": float(mean_reward),
+            "std_reward": float(std_reward),
+            "mean_length": float(np.mean(lengths)),
         }
-
-    def _make_env(
-        self, render_mode: Optional[str], training: bool
-    ) -> tuple[gym.Env | VecEnv, Optional[VecNormalize]]:
-        """Create a Reacher-v5 env, optionally wrapped/normalized."""
-
-        def make_env() -> gym.Env:
-            if self.use_embedding:
-                return ReacherWithEmbedding(
-                    embedding_model=self.embedding_model,
-                    use_embedding=True,
-                    history_length=self.history_length,
-                    render_mode=render_mode,
-                )
-            return gym.make("Reacher-v5", render_mode=render_mode)
-
-        if self.normalize_observations or self.normalize_rewards:
-            vec_env = DummyVecEnv([make_env])
-            if self.seed is not None:
-                vec_env.seed(self.seed)
-            vec_norm = VecNormalize(
-                vec_env,
-                norm_obs=self.normalize_observations,
-                norm_reward=self.normalize_rewards,
-                clip_obs=self.clip_obs,
-                training=training,
-            )
-            if not training:
-                vec_norm.training = False
-                vec_norm.norm_reward = False
-            return VecMonitor(vec_norm), vec_norm
-
-        env = Monitor(make_env())
-        return env, None
-
-    def _sync_vec_normalize(self, eval_vec_norm: Optional[VecNormalize]) -> None:
-        """Sync normalization stats from training env to eval env."""
-        if self.vec_normalize is None or eval_vec_norm is None:
-            return
-        eval_vec_norm.obs_rms = self.vec_normalize.obs_rms
-        if hasattr(self.vec_normalize, "ret_rms"):
-            eval_vec_norm.ret_rms = self.vec_normalize.ret_rms
-        eval_vec_norm.training = False
-        eval_vec_norm.norm_reward = False
+        
