@@ -1,0 +1,48 @@
+# GRU(256) → Linear(256→128) → Linear(128→256)
+# Signed g-layer with soft non-negativity penalty in the loss
+# Cosine loss on DoS targets, no dropout
+# Train:
+#Please update data_path and checkpoint_dir for desired locations of where the generated data is and where the model is to be saved.
+# python scripts/train_updated.py --config articulated/configs/estimation/so2_gru_glayer_signed.yaml
+
+seed: 42
+
+data:
+  data_path: "/mldata/rohankoshy/trajectories/trajectories_so2_diff_kappa.pt"
+  batch_size: 64
+  seq_length: 500
+  n_place_cells: 256
+  kappa_excite: 6.0
+  kappa_inhib: 3.0
+  manifold: "so2"
+  pc_layout: "product"
+  provide_init_pos: true
+  num_workers: 4
+  pc_kernel: "dos"
+
+model:
+  input_size: 2
+  hidden_size: 256
+  output_size: 256
+  g_size: 128
+  model_type: "gru"
+  learning_rate: 1.0e-3
+  weight_decay: 0.0
+  use_init_pos: true
+  init_pos_size: 4
+  loss_type: "cosine"
+  pc_layout: "product"
+  neg_penalty_weight: 3.0e-4
+
+trainer:
+  max_epochs: 30
+  accelerator: "auto"
+  devices: 1
+  log_every_n_steps: 50
+
+logging:
+  wandb: true
+  project: "articulated-estimation"
+  name: "so2-dos-gru256-g128-signed-cosine-negpen1e4"
+
+checkpoint_dir: "checkpoints/estimation/gru_so2_glayer_signed_g128_h128_neg_pen_high"
